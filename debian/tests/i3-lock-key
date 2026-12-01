@@ -1,0 +1,114 @@
+#!/bin/sh
+# The X11 session's lock key locks without dbus-send, which isn't installed
+# everywhere (Fedora ships it in dbus-tools, which nothing pulls in). A
+# dbus-send that fails is put first on PATH, and a stand-in for
+# gnome-flashback's org.gnome.ScreenSaver records Lock calls. Checked:
+#  1. the wm.program.lock_i3 default that 55_session_keybindings sets locks;
+#  2. the lock key (regolith-i3-lock-handler --lock-key, with no handler
+#     running) locks with wm.program.lock_i3 unset, and with the earlier
+#     dbus-send default copied into the user's resources;
+#  3. a lock program of the user's own still runs instead.
+set -eu
+
+tmp=${AUTOPKGTEST_TMP:-$(mktemp -d)}
+fail=0
+partial=/usr/share/regolith/i3/config.d/55_session_keybindings
+former='dbus-send --type=method_call --dest=org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver.Lock'
+
+mkdir -p "$tmp/bin"
+printf '#!/bin/sh\necho "$*" >> "%s/dbus-send.calls"\necho "dbus-send: command not found" >&2\nexit 127\n' \
+    "$tmp" > "$tmp/bin/dbus-send"
+chmod +x "$tmp/bin/dbus-send"
+
+if grep -rl 'dbus-send' /usr/share/regolith/i3/config.d /usr/share/regolith/common/config.d 2>/dev/null; then
+    echo "FAIL: the partials above still run dbus-send"
+    fail=1
+else
+    echo "ok: no i3 or common partial runs dbus-send"
+fi
+
+# org.gnome.ScreenSaver: record Lock calls in $STUB_LOG
+cat > "$tmp/screensaver.py" <<'EOF2'
+import os
+from gi.repository import Gio, GLib
+XML = """<node><interface name="org.gnome.ScreenSaver">
+<method name="Lock"/></interface></node>"""
+iface = Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0]
+def call(conn, sender, path, iface_name, method, params, inv):
+    with open(os.environ["STUB_LOG"], "a") as log:
+        log.write("%s\n" % method)
+    inv.return_value(None)
+def acquired(conn, name):
+    conn.register_object("/org/gnome/ScreenSaver", iface, call, None, None)
+Gio.bus_own_name(Gio.BusType.SESSION, "org.gnome.ScreenSaver", 0,
+                 acquired, None, None)
+GLib.MainLoop().run()
+EOF2
+
+Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp -noreset \
+    3>"$tmp/display" >"$tmp/xvfb.log" 2>&1 &
+xvfb=$!
+trap 'kill $xvfb 2>/dev/null || true' EXIT
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$tmp/display" ] && break; sleep 0.5; done
+DISPLAY=":$(cat "$tmp/display")"
+export DISPLAY
+
+# run COMMAND...: on a bus of its own, with the stand-in for gnome-flashback
+cat > "$tmp/run" <<'EOF2'
+#!/bin/sh
+set -eu
+t=$AUTOPKGTEST_TMP
+python3 "$t/screensaver.py" &
+stub=$!
+for _ in $(seq 50); do
+    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.NameHasOwner org.gnome.ScreenSaver 2>/dev/null \
+        | grep -q true && break
+    sleep 0.1
+done
+PATH="$t/bin:$PATH" timeout 30 "$@" > "$t/out.log" 2>&1 || echo "exit status $?" >> "$t/out.log"
+kill $stub
+EOF2
+chmod +x "$tmp/run"
+
+# expect NAME LOCKS(yes/no) COMMAND...
+expect() {
+    name=$1 locks=$2
+    shift 2
+    rm -f "$tmp/lock.log" "$tmp/dbus-send.calls" "$tmp/custom.ran"
+    AUTOPKGTEST_TMP="$tmp" STUB_LOG="$tmp/lock.log" dbus-run-session -- "$tmp/run" "$@"
+    if [ "$locks" = yes ] && grep -qx Lock "$tmp/lock.log" 2>/dev/null; then
+        echo "ok: $name: org.gnome.ScreenSaver.Lock was called"
+    elif [ "$locks" = no ] && [ ! -e "$tmp/lock.log" ] && [ -e "$tmp/custom.ran" ]; then
+        echo "ok: $name: the user's lock program ran instead"
+    else
+        echo "FAIL: $name: expected locks=$locks; output:"
+        sed 's/^/      /' "$tmp/out.log"
+        fail=1
+    fi
+    if [ -e "$tmp/dbus-send.calls" ]; then
+        echo "FAIL: $name: ran dbus-send $(cat "$tmp/dbus-send.calls")"
+        fail=1
+    fi
+}
+
+# shellcheck disable=SC2016 # $wm is literal text in the partial
+default=$(sed -n 's/^set_from_resource \$wm\.program\.lock_i3 wm\.program\.lock_i3 //p' "$partial")
+if [ -n "$default" ]; then
+    expect "the default in 55_session_keybindings" yes /bin/sh -c "$default"
+else
+    echo "FAIL: no wm.program.lock_i3 default in $partial"
+    fail=1
+fi
+
+xrdb -remove
+expect "lock key, wm.program.lock_i3 unset" yes regolith-i3-lock-handler --lock-key
+
+printf 'wm.program.lock_i3: %s\n' "$former" | xrdb -merge
+expect "lock key, the earlier dbus-send default in the resources" yes \
+    regolith-i3-lock-handler --lock-key
+
+printf 'wm.program.lock_i3: touch %s/custom.ran\n' "$tmp" | xrdb -merge
+expect "lock key, a lock program of the user's own" no regolith-i3-lock-handler --lock-key
+
+exit $fail

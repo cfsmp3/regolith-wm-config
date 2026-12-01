@@ -16,7 +16,8 @@ This program gives such a session the sway session's behaviour.
 It handles lock requests while both of these hold, and follows both live:
 
   - wm.program.lock_i3, read from the X server's resource database, names a
-    command other than the one 55_session_keybindings ships with;
+    command other than the one 55_session_keybindings ships with (or shipped
+    with before);
   - gnome-flashback's lock screen is off (org.gnome.gnome-flashback
     screensaver is false).
 
@@ -86,8 +87,17 @@ PROGRAM = "regolith-i3-lock-handler"
 # The resource and the default that 55_session_keybindings sets the lock key
 # from. With the default, gnome-flashback's lock screen locks the session.
 LOCK_RESOURCE = "wm.program.lock_i3"
-DEFAULT_LOCK_COMMAND = ("dbus-send --type=method_call --dest=org.gnome.ScreenSaver "
-                        "/org/gnome/ScreenSaver org.gnome.ScreenSaver.Lock")
+DEFAULT_LOCK_COMMAND = ("gdbus call --session --dest org.gnome.ScreenSaver "
+                        "--object-path /org/gnome/ScreenSaver "
+                        "--method org.gnome.ScreenSaver.Lock")
+# Earlier defaults. A user's resources may still hold one, copied from
+# 55_session_keybindings; it counts as the default, and the default runs in
+# its place: dbus-send isn't installed everywhere (Fedora ships it in
+# dbus-tools, which nothing pulls in).
+FORMER_DEFAULT_LOCK_COMMANDS = (
+    "dbus-send --type=method_call --dest=org.gnome.ScreenSaver "
+    "/org/gnome/ScreenSaver org.gnome.ScreenSaver.Lock",
+)
 
 HANDLER_NAME = "org.regolith.i3.LockHandler"
 HANDLER_PATH = "/org/regolith/i3/LockHandler"
@@ -256,9 +266,12 @@ class XDisplay:
             x.XrmDestroyDatabase(database)
 
     def lock_command(self):
-        """wm.program.lock_i3 as i3 sets it: the resource, or the default."""
+        """wm.program.lock_i3 as i3 sets it: the resource, or the default.
+        An earlier default gives the current one."""
         value = self.resource(LOCK_RESOURCE)
         if value is None or not value.strip():
+            return DEFAULT_LOCK_COMMAND
+        if normalise(value) in map(normalise, FORMER_DEFAULT_LOCK_COMMANDS):
             return DEFAULT_LOCK_COMMAND
         return value.strip()
 

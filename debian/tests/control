@@ -7,3 +7,13 @@ Depends: regolith-i3-workspace-memory,
   xserver-xorg-core,
   xserver-xorg-video-dummy
 Restrictions: needs-root, allow-stderr, skippable
+
+Tests: i3-lock-key
+Depends: regolith-i3-session,
+  dbus,
+  libglib2.0-bin,
+  python3-gi,
+  gir1.2-glib-2.0,
+  x11-xserver-utils,
+  xvfb
+Restrictions: allow-stderr
