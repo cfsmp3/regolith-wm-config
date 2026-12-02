@@ -344,7 +344,8 @@ Architecture: any
 Depends: ${misc:Depends},
   regolith-wm-config,
   i3xrocks,
-  regolith-i3xrocks-config
+  regolith-i3xrocks-config,
+  x11-xserver-utils
 Description: regolith default bar and status indicators
  Status bar indicator integration.
 

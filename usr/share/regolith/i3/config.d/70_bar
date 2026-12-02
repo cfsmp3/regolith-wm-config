@@ -32,6 +32,19 @@ set_from_resource $wm.bar.binding.wheel_right wm.bar.binding.wheel_right --relea
 # i3xrocks config file. Override this for a custom status bar generator.
 set_from_resource $wm.bar.status_command wm.bar.status_command i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d
 
+# i3bar draws no tray for "tray_output primary" while no active output is
+# primary: on Xvfb, when nothing ran xrandr --primary, or after the
+# primary screen was switched off. Then mark the first active output primary
+# so that the tray shows there (sway shows it on every output). This is checked
+# when i3 starts or restarts and whenever the outputs change. A primary output
+# that is set, or another wm.bar.trayoutput, is left alone.
+exec_always --no-startup-id [ "$wm.bar.trayoutput" = primary ] \
+  && { echo; exec i3-msg -t subscribe -m '[ "output" ]'; } | while read -r _; do \
+    xrandr --listactivemonitors | grep -Eq '^ *[0-9]+: \+?\*' && continue; \
+    regolith_tray_output=$(xrandr | awk '$2 == "connected" && $3 ~ /^[0-9]/ { print $1; exit }'); \
+    [ -z "$regolith_tray_output" ] || xrandr --output "$regolith_tray_output" --primary; \
+  done
+
 # The bar configuration
 bar {
   position $wm.bar.position
