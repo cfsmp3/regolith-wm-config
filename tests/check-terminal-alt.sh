@@ -10,7 +10,11 @@
 #   (whatever its value), not while a custom shortcut is on the same keys
 #   (however the accelerator is spelled), and not for "none"; i3 gets Alt as
 #   Mod1; where neither regolith3 folder can be made, the binding goes to a
-#   folder of the user's own in the temporary folder.
+#   folder of the user's own in the temporary folder;
+# - nor where the window manager's configuration binds the same keys outside
+#   its modes (a user's own binding, a Regolith one that lands on them through
+#   a resource, one in the partials file or an included folder), which i3
+#   reports as an error and sway as an overwrite; the follower is told so.
 # Run from the top of the source tree (debian/rules runs it at build time).
 set -eu
 
@@ -121,12 +125,36 @@ settings() {
     } > "$work/config/glib-2.0/settings/keyfile"
 }
 
+# The window manager's configuration: the user's root configuration (read
+# instead of the system's, so the build host's own never is), resources from
+# stand-ins for xrdb and trawldb, and an optional regolith-wm-partials file
+mkdir -p "$work/home/.config/regolith3/i3" "$work/home/.config/regolith3/sway" "$work/bin"
+for tool in xrdb trawldb; do
+    printf '#!/bin/sh\ncat "%s/resources" 2>/dev/null\n' "$work" > "$work/bin/$tool"
+    chmod +x "$work/bin/$tool"
+done
+# rootcfg <wm>: the root configuration from stdin; partials <wm>: the partials
+# file from stdin; no_config: empty root configurations, no partials, no resources
+rootcfg() { cat > "$work/home/.config/regolith3/$1/config"; }
+partials() { cat > "$work/partials-$1"; }
+no_config() {
+    : > "$work/home/.config/regolith3/i3/config"
+    : > "$work/home/.config/regolith3/sway/config"
+    rm -f "$work/partials-i3" "$work/partials-sway" "$work/resources"
+}
+no_config
+
 # binding <schemas> <wm> <combination>: the bindsym line the helper writes,
 # or "unbound"
 binding() {
     local run=$work/run-$RANDOM out
     mkdir -m 0700 "$run"
-    out=$(env -i PATH=/usr/bin:/bin HOME="$work/home" XDG_RUNTIME_DIR="$run" \
+    if [ -f "$work/partials-$2" ]; then
+        mkdir -p "$run/regolith3/wm-partials"
+        cp "$work/partials-$2" "$run/regolith3/wm-partials/$2"
+    fi
+    echo "$run" > "$work/last-run"  # binding runs in a subshell
+    out=$(env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" XDG_RUNTIME_DIR="$run" \
         XDG_DATA_DIRS="$work/no-data" XDG_CONFIG_HOME="$work/config" \
         GSETTINGS_SCHEMA_DIR="$work/schemas-$1" GSETTINGS_BACKEND=keyfile \
         python3 -s "$HELPER" binding "$2" "$3" 2>"$work/stderr") || {
@@ -177,12 +205,81 @@ settings '<Control><Alt>y'
 expect "a custom shortcut on other keys leaves Ctrl+Alt+t bound" \
     "bindsym Ctrl+Alt+t $cmd" custom sway 'Ctrl+Alt+t'
 
+# --- the window manager's own bindings -----------------------------------------
+
+settings ''
+# taken <description> <true|false> <wm>: what the last run told the follower
+taken() {
+    local got
+    got=$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("taken")).lower())' \
+        "$(cat "$work/last-run")/regolith3/terminal-alt/$3.state" 2>/dev/null || echo missing)
+    [ "$got" = "$2" ] && pass "$1" || fail "$1: taken is '$got', expected '$2'"
+}
+rootcfg i3 <<'EOF2'
+bindsym Ctrl+Mod1+t exec --no-startup-id my-terminal
+EOF2
+expect "a binding of the same keys in the configuration keeps the key unbound (i3)" \
+    unbound none i3 'Ctrl+Alt+t'
+taken "the follower is told the configuration has the keys" true i3
+rootcfg sway <<'EOF2'
+bindsym Alt+Control+T exec my-terminal
+EOF2
+expect "the same keys in another spelling keep the key unbound (sway)" \
+    unbound none sway 'Ctrl+Alt+t'
+no_config
+expect "with nothing on the keys the key is bound" \
+    "bindsym Ctrl+Mod1+t $cmd" none i3 'Ctrl+Alt+t'
+taken "and the follower is told the keys are free" false i3
+for wm in i3 sway; do
+    rootcfg $wm <<'EOF2'
+set_from_resource $mod wm.mod Mod4
+set_from_resource $wm.binding.touchpad wm.binding.touchpad Ctrl+t
+set $mode_resize Resize
+bindsym $mod+$wm.binding.touchpad exec --no-startup-id regolith-quick-toggle touchpad toggle
+mode "$mode_resize" {
+    bindsym Ctrl+Mod1+t mode "default"
+}
+bindsym --release Ctrl+Mod1+t exec on-release
+include $(/usr/bin/regolith-terminal-alt binding i3 '$wm.binding.terminal_alt')
+EOF2
+done
+expect "Super+Ctrl+t, a binding in a mode, a release binding and the helper's own include leave the key bound" \
+    "bindsym Ctrl+Mod1+t $cmd" none i3 'Ctrl+Alt+t'
+echo 'wm.mod:	Mod1' > "$work/resources"
+expect "with wm.mod Mod1, \$mod+Ctrl+t takes the keys (i3, X resources)" \
+    unbound none i3 'Ctrl+Alt+t'
+expect "with wm.mod Mod1, \$mod+Ctrl+t takes the keys (sway, trawl)" \
+    unbound none sway 'Ctrl+Alt+t'
+expect "another combination stays bound" \
+    "bindsym Ctrl+Mod1+y $cmd" none i3 'Ctrl+Alt+y'
+no_config
+rootcfg i3 <<'EOF2'
+include $(/usr/bin/regolith-wm-partials i3)
+EOF2
+partials i3 <<'EOF2'
+# from ~/.config/regolith3/i3/config.d/50_terminal
+bindsym Ctrl+Mod1+t exec my-terminal
+EOF2
+expect "a binding in the partials file regolith-wm-partials wrote takes the keys" \
+    unbound none i3 'Ctrl+Alt+t'
+no_config
+mkdir -p "$work/home/.config/regolith3/sway/config.d"
+echo 'bindsym Ctrl+Alt+t exec my-terminal' > "$work/home/.config/regolith3/sway/config.d/50_terminal"
+rootcfg sway <<'EOF2'
+include $HOME/.config/regolith3/sway/config.d/*
+EOF2
+expect "a binding in an included folder takes the keys" \
+    unbound none sway 'Ctrl+Alt+t'
+rm -r "$work/home/.config/regolith3/sway/config.d"
+no_config
+
 # Where neither regolith3 folder can be made, regolith-wm-partials falls back
 # to the shipped partials; the key must stay bound there too, from a folder
 # of the user's own in the temporary folder.
 blocked=$work/blocked
 mkdir -m 0700 "$blocked" "$blocked/run" "$blocked/home" "$blocked/tmp"
 mkdir "$blocked/home/.cache"
+mkdir -p "$blocked/home/.config/regolith3/sway" && : > "$blocked/home/.config/regolith3/sway/config"
 touch "$blocked/run/regolith3" "$blocked/home/.cache/regolith3"
 out=$(env -i PATH=/usr/bin:/bin HOME="$blocked/home" XDG_RUNTIME_DIR="$blocked/run" \
     TMPDIR="$blocked/tmp" XDG_DATA_DIRS="$work/no-data" XDG_CONFIG_HOME="$work/config" \
